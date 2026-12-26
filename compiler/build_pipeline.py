@@ -26,14 +26,31 @@ from onnx_partition import NPU_OPS, Partitioner, simplify_onnx, infer_shapes_sli
 
 
 def make_ort_session(model_proto, work_dir: Path, tag: str):
+    import os
+    import shutil
+    import tempfile
     import onnxruntime as ort
-    work_dir.mkdir(parents=True, exist_ok=True)
-    p = work_dir / f"{tag}.onnx"
-    onnx.save_model(model_proto, str(p), save_as_external_data=True, all_tensors_to_one_file=True,
-                    location=f"{tag}_weights.bin", size_threshold=1024)
-    so = ort.SessionOptions()
-    so.intra_op_num_threads = 8
-    return ort.InferenceSession(str(p), sess_options=so, providers=["CPUExecutionProvider"])
+    # onnx 1.12 external-data save can corrupt weights when external_data fields / shared buffers exist.
+    # Use a fresh temp dir per session, clear external_data metadata, and save inline when < 1.4GB.
+    tdir = tempfile.mkdtemp(prefix=f"vnpu_ort_{tag}_")
+    p = Path(tdir) / f"{tag}.onnx"
+    m = copy.deepcopy(model_proto)
+    for t in m.graph.initializer:
+        t.ClearField("external_data")
+        t.data_location = TensorProto.DEFAULT
+    try:
+        if m.ByteSize() < 1_400_000_000:
+            onnx.save_model(m, str(p), save_as_external_data=False)
+        else:
+            onnx.save_model(m, str(p), save_as_external_data=True, all_tensors_to_one_file=True,
+                            location=f"{tag}_weights.bin", size_threshold=1024)
+        del m
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = 8
+        sess = ort.InferenceSession(str(p), sess_options=so, providers=["CPUExecutionProvider"])
+    finally:
+        shutil.rmtree(tdir, ignore_errors=True)
+    return sess
 
 
 def feed_for_rank(arr, rank: int, dtype):
@@ -96,15 +113,18 @@ def main():
 
     cal_npz = np.load(args.cal_inputs)
     model_raw = onnx.load(args.model)
+    DT_MAP = {TensorProto.INT64: ("int64", np.int64), TensorProto.INT32: ("int32", np.int32),
+              TensorProto.BOOL: ("bool", np.bool_), TensorProto.FLOAT16: ("float16", np.float16)}
     orig_model_inputs_tmp = []
     onnx_rank_map = {}
     for vi in model_raw.graph.input:
         t = vi.type.tensor_type
-        orig_model_inputs_tmp.append((vi.name, "int64" if t.elem_type == TensorProto.INT64 else "float32"))
+        dt_s, np_dt = DT_MAP.get(t.elem_type, ("float32", np.float32))
+        orig_model_inputs_tmp.append((vi.name, dt_s, np_dt))
         onnx_rank_map[vi.name] = len(vi.type.tensor_type.shape.dim)
     sample_feeds_tmp = {}
-    for nm, dt in orig_model_inputs_tmp:
-        sample_feeds_tmp[nm] = feed_for_rank(cal_npz[nm][0], onnx_rank_map[nm], np.int64 if dt == "int64" else np.float32)
+    for nm, dt_s, np_dt in orig_model_inputs_tmp:
+        sample_feeds_tmp[nm] = feed_for_rank(cal_npz[nm][0], onnx_rank_map[nm], np_dt)
     print("simplifying ONNX ...", flush=True)
     pm, init_map = simplify_onnx(model_raw, sample_feeds=sample_feeds_tmp)
     del model_raw
@@ -114,9 +134,9 @@ def main():
     orig_model_inputs = []
     for vi in pm.graph.input:
         t = vi.type.tensor_type
-        dtype = "int64" if t.elem_type == TensorProto.INT64 else ("float16" if t.elem_type == TensorProto.FLOAT16 else "float32")
+        dtype, np_dt = DT_MAP.get(t.elem_type, ("float32", np.float32))
         if vi.name in cal_npz:
-            shape = list(feed_for_rank(cal_npz[vi.name][0], len(t.shape.dim), np.float32).shape)
+            shape = list(feed_for_rank(cal_npz[vi.name][0], len(t.shape.dim), np_dt).shape)
         else:
             shape = [d.dim_value for d in t.shape.dim]
         orig_model_inputs.append({"name": vi.name, "shape": shape, "dtype": dtype})
@@ -128,7 +148,8 @@ def main():
         f = {}
         for m_in in orig_model_inputs:
             arr = cal_npz[m_in["name"]][k]
-            f[m_in["name"]] = feed_for_rank(arr, onnx_rank_map.get(m_in["name"], arr.ndim), np.int64) if m_in["dtype"] == "int64" else feed_for_rank(arr, onnx_rank_map.get(m_in["name"], arr.ndim), np.float32)
+            np_dt = {"int64": np.int64, "int32": np.int32, "bool": np.bool_, "float16": np.float16}.get(m_in["dtype"], np.float32)
+            f[m_in["name"]] = feed_for_rank(arr, onnx_rank_map.get(m_in["name"], arr.ndim), np_dt)
         cal_feeds.append(f)
 
     residual_idx = part.find_residual_adds()
@@ -196,6 +217,23 @@ def main():
             is_npu[i] = False
         if any(t and t not in part.init_map and t in non_float_t for t in n.input) or any(o in non_float_t for o in n.output):
             is_npu[i] = False
+
+    # Keep output-formatting Concat nodes (feeding model outputs via Transpose/Reshape/etc.) on CPU so
+    # heterogeneous outputs (e.g. YOLO box coords in [0,640] + class probs in [0,1]) get separate quant scales.
+    out_anc = set(part.out_names)
+    for _ in range(4):
+        for i, n in enumerate(part.nodes):
+            if n.output and n.output[0] in out_anc and n.op_type in ("Transpose", "Reshape", "Squeeze", "Unsqueeze", "Flatten"):
+                for t in n.input:
+                    if t:
+                        out_anc.add(t)
+    n_cpu_tail_concat = 0
+    for i, n in enumerate(part.nodes):
+        if n.op_type in ("Concat", "Softmax") and n.output and n.output[0] in out_anc and is_npu[i]:
+            is_npu[i] = False
+            n_cpu_tail_concat += 1
+    if n_cpu_tail_concat:
+        print(f"kept {n_cpu_tail_concat} output Concat/Softmax nodes on CPU (independent quant scales + FP32 probs)", flush=True)
 
     rms_groups = []
     rms_first_of = {}  # first node index -> group dict

@@ -14,6 +14,40 @@
    - 通用 C 运行库 `libvnpu.so`（基于 VIPLite）：加载任意 `.nb`（支持 **1～16 个输入、1～16 个输出**），自动查询 `FP32 / FP16 / INT16 / INT8 / UINT8` 格式、定点位置 `fl`、仿射 `scale / zero_point`，在 C 层完成 buffer 分配、prepare 与执行；
    - Python 图执行器 `GraphEngine`（仅需 `numpy` + 标准库 `ctypes`，板端无需 PyTorch / onnxruntime）：按 manifest 拓扑计划执行子图，自动在 NPU 边界做输入量化与输出反量化；CPU 节点由内置 numpy 算子解释器执行（支持 `RMSNorm`、`LayerNormalization`、`Add/Sub/Mul/Div`、`MatMul/Gemm`、`Softmax`、`Slice/Concat/Reshape/Gather/Transpose`、`Cast/Shape` 等常用编码器算子）。
 
+## 场景预编译成品包 v1.1.0（NPU 真正擅长的场景，解压零参数直接跑）
+
+在 **[v1.1.0-prebuilt Release](https://github.com/myxxr/vnpu-generic/releases/tag/v1.1.0-prebuilt)** 中我们提供了一批 NPU 优势场景的端到端自包含预编译包（每个包解压后都自带 `runtime/`、`examples/`、`models/`、`assets/`）：
+
+| 预编译包 | 场景与模型 | 实测延迟（香橙派 4 Pro） | 端到端业务实测指标 |
+|---|---|---|---|
+| [vnpu-engine-arm64-prebuilt-v1.1.tar.gz](https://github.com/myxxr/vnpu-generic/releases/download/v1.1.0-prebuilt/vnpu-engine-arm64-prebuilt-v1.1.tar.gz) | 仅通用引擎 + 全部示例脚本（约 26KB） | — | 配合其他模型包或自编译模型使用 |
+| [yolov8n-uint8-prebuilt.tar.gz](https://github.com/myxxr/vnpu-generic/releases/download/v1.1.0-prebuilt/yolov8n-uint8-prebuilt.tar.gz) | YOLOv8n COCO 80 类目标检测（uint8，**1 个 NBG 3.7MB**） | **约 31 ms/张** | 测试图检出 bus+person，命中类别全对、框 IoU 约 0.88–0.93 |
+| [yolov8n-pose-uint8-prebuilt.tar.gz](https://github.com/myxxr/vnpu-generic/releases/download/v1.1.0-prebuilt/yolov8n-pose-uint8-prebuilt.tar.gz) | YOLOv8n-pose 17 关键点姿态估计（uint8，**1 个 NBG 3.1MB**） | **约 33–37 ms/张** | 输出余弦 0.9998，关键点像素位置与 FP32 高度吻合 |
+| [face-gate-int16-prebuilt.tar.gz](https://github.com/myxxr/vnpu-generic/releases/download/v1.1.0-prebuilt/face-gate-int16-prebuilt.tar.gz) | SCRFD-2.5G 人脸检测 + MobileFaceNet 识别 1:N 门禁（int16，各 **1 个 NBG**） | 检测 **约 26–29 ms** + 特征 **约 5.3 ms/脸** | 特征向量余弦 **0.99999**；两张 6 人合照均 **6/6 人脸检出且识别身份与 FP32 完全一致** |
+| [clip-vision-int16-prebuilt.tar.gz](https://github.com/myxxr/vnpu-generic/releases/download/v1.1.0-prebuilt/clip-vision-int16-prebuilt.tar.gz) | CLIP ViT-B/32 视觉编码器（int16，2 个 NBG） | **约 68–70 ms/张** | 图像向量余弦 **0.99997**，零样本分类 Top-1 **6/6 与 FP32 一致**；支持以图搜图 |
+| [bge-base-zh-int16-prebuilt.tar.gz](https://github.com/myxxr/vnpu-generic/releases/download/v1.1.0-prebuilt/bge-base-zh-int16-prebuilt.tar.gz) | bge-base-zh-v1.5 中文语义向量（int16，**1 个 NBG 137.8MB**） | **约 116–124 ms/条**（seq=128） | 中文检索 Top-1 **5/5 与 FP32 一致**，第一名与第二名相似度差距大（0.55–0.74 vs 0.27–0.42） |
+| [ocr-det-uint8-prebuilt.tar.gz](https://github.com/myxxr/vnpu-generic/releases/download/v1.1.0-prebuilt/ocr-det-uint8-prebuilt.tar.gz) | PP-OCRv4 文字行检测 DBNet（uint8，**1 个 NBG 2.2MB**，输入 480×480） | **约 20–23 ms/张** | 产品标签图 **16/16** 文字区域检出、合成页面 **4/4** 文字行检出 |
+| [silero-vad-int16-prebuilt.tar.gz](https://github.com/myxxr/vnpu-generic/releases/download/v1.1.0-prebuilt/silero-vad-int16-prebuilt.tar.gz) | Silero-VAD 流式语音活动检测（int16，3 个 NBG，**实验性**） | **约 1.3 ms / 32ms 音频帧**（约 24 倍实时余量） | 测试信号概率与 FP32 平均绝对误差约 0.0004（详见下方已知边界说明） |
+| [SHA256SUMS.txt](https://github.com/myxxr/vnpu-generic/releases/download/v1.1.0-prebuilt/SHA256SUMS.txt) | 校验和 | | |
+
+在香橙派 4 Pro 上一键体验（以人脸门禁为例，其他脚本同理见 `examples/README.md`）：
+
+```bash
+sudo apt-get install -y python3-numpy python3-opencv python3-pil
+tar -xzf face-gate-int16-prebuilt.tar.gz -C face_demo
+cd face_demo
+python3 examples/face_gate.py
+
+# 其他模型包同理：
+# python3 examples/yolo_detect.py
+# python3 examples/yolo_pose.py
+# python3 examples/clip_zeroshot.py
+# python3 examples/bge_zh_search.py --query "怎么做红烧肉"
+# python3 examples/ocr_detect.py
+```
+
+> 许可提示：SCRFD / MobileFaceNet 权重源自 InsightFace，仅限**非商业研究用途**；YOLOv8 权重遵循 Ultralytics 许可证（AGPL-3.0 等）。详见仓库 `NOTICE` 和各包内 `assets/LICENSE_NOTE.txt`。
+
 ## 预编译成品下载（免 ACUITY、免 x86 编译）
 
 已经帮你把 ARM64 引擎和 3 个常用模型编译打包好放在 **[GitHub Releases](https://github.com/myxxr/vnpu-generic/releases/tag/v1.0.0-prebuilt)**：
@@ -61,6 +95,25 @@ python3 runtime/benchmark.py ./bge_m3 --lib runtime/libvnpu.so --loops 10
 
 以上结果均已在香橙派 4 Pro（全志 A733）上实测。通用引擎还支持处理标准 HuggingFace 导出的 `input_ids`/`attention_mask` ONNX（嵌入 `Gather` 与布尔掩码节点自动留 CPU 执行，超大负掩码常数如 `-3.4e38` 自动等价规整为 `-10000` 以保护 int16 量化刻度）。
 
+## 通用编译器与运行时改进（v1.1）
+
+为了让视觉/音频/多模态模型也能零手工切图运行，本版本对通用编译器与运行时做了以下增强：
+
+- **ORT 精确常量折叠**：纯常量输入的算子 DAG（`Where/Equal/ConstantOfShape/Range/Concat/Slice/Cast` 等）统一在编译期交给 onnxruntime 精确计算并写回常量，不再依赖手写 numpy 模拟形状表达式；每次形状推导前清理陈旧 `value_info`，并自动将 `Reshape` shape 槽、`Unsqueeze/Squeeze` axes 槽、`Range` 输入规范为 `int64`。
+- **极端负掩码双阶段清洗**：常量折叠前后各清洗一次 `< -1e5` 及 `-inf` 常量为 `-10000`，防止折叠后新生成的掩码常数污染量化 scale。
+- **ORT 参考会话防污染**：规避 `onnx 1.12` `save_as_external_data=True` 在某些模型上写坏权重的问题——ORT 参考/校准会话全部使用独立全新临时目录（<1.4GB 直接内联保存、清除 `external_data` 字段）。
+- **末端 `Concat` / `Softmax` 解耦**：直接产出模型输出的末端 `Concat`（如 YOLO 拼接 0–640 的框坐标与 0–1 的类别概率）和末端 `Softmax` 自动留在 CPU FP32 执行，保证异构分支各自独立量化精度。
+- **更多算子上 NPU**：`NPU_OPS` 扩充 `Split`、`Flatten`、`Resize`、`ConvTranspose`、`HardSigmoid`、`PRelu`、`LeakyRelu`、`BatchNormalization`、`LayerNormalization`、`Gelu` 等，使 YOLOv8n / pose / SCRFD / MobileFaceNet / PP-OCR det 都能收进 **1 个 NBG**。CPU numpy 解释器同步补齐 `ArgMax/ArgMin`、`Resize`（nearest/bilinear）、`LeakyRelu`、`BatchNormalization`、`InstanceNormalization`、`Range`、`Log` 等算子并修复 `Transpose`/`Flatten`/`ArgMax` 兼容性。
+- **校准输入 dtype 映射**：支持 `int64 / int32 / bool / float16` 多种模型输入类型。
+
+## 已知边界与选型建议（诚实说明）
+
+- **OCR 识别头（SVTR `ocr_rec`）与 CLIP 文本塔（`clip_text`）**：目前 per-tensor int16/uint8 量化下，CTC 尖锐 logits 峰值与 CLIP 文本向量精度在 A733 NPU 上未达标（尽管整图 FP32 子图与参考余弦 1.0）。因此：
+  - CLIP 零样本场景的标签文本向量采用离线预计算（实际业务中候选标签通常固定，图像编码完全在 NPU 上以约 70ms/张运行）；
+  - OCR 场景本仓库提供 NPU 文字区域检测（约 20ms/张），若需完整文字识别建议识别头跑 CPU RapidOCR/PaddleOCR。
+- **Silero-VAD**：板端推理极快（约 1.3ms/32ms 帧）且与 FP32 子图对齐良好，但在我们抽取的固定分支模型与测试音频上整体语音概率偏低（FP32 原模型同样约 0.03），因此标注为**实验性示例**，供需要低延迟前级门控的用户自行验证。
+- **大型生成式 LLM / 0.6B 级向量模型**：这类模型在这颗标称 3 TOPS（int16 实测有效约 25–30 GMAC/s）的 NPU 上受固定窗口填充和有效算力限制；在同一块香橙派 4 Pro 上，CPU `llama.cpp` Q8_0 动态长度推理跑 `Qwen3-Embedding-0.6B` 短查询约 0.27s/条（缓存命中约 0.09s），比 NPU `seq=128` 窗口（约 0.62s）或 `seq=512` 窗口（约 10s）更实用。NPU 的主场是 CNN、ViT 视觉编码器、人脸/OCR 检测和 BERT 系中型向量模型。
+
 ## 目录结构
 
 ```text
@@ -73,6 +126,14 @@ runtime/
   build.sh             # 板端 gcc 编译脚本 -> libvnpu.so
   engine.py            # 通用 numpy 图执行器 + 自动 NPU 量化边界转换
   benchmark.py         # 通用基准测试（自动对比 expected_outputs.npz 并测延迟）
+examples/
+  yolo_detect.py       # YOLOv8n 目标检测端到端示例（含 COCO 标签、NMS 和画框）
+  yolo_pose.py         # YOLOv8n-pose 17 关键点姿态估计与骨骼绘制
+  face_gate.py         # SCRFD + MobileFaceNet 1:N 人脸库比对门禁
+  clip_zeroshot.py     # CLIP 零样本图像分类 / 以图搜图
+  bge_zh_search.py     # bge-base-zh-v1.5 中文句库检索
+  ocr_detect.py        # PP-OCRv4 文字区域检测外框绘制
+  vad_stream.py        # Silero-VAD 流式 WAV 语音活动检测（实验性）
 ```
 
 ## 快速开始

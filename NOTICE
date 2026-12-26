@@ -1,0 +1,28 @@
+vnpu-generic is licensed under the MIT License (see LICENSE).
+
+Prebuilt model NBG bundles distributed in GitHub Releases are compiled from third-party
+open-source ONNX models. Model weights and any bundled sample assets remain subject to
+their respective upstream licenses:
+
+- YOLOv8n / YOLOv8n-pose (Ultralytics): AGPL-3.0 or Ultralytics Enterprise License.
+  https://github.com/ultralytics/ultralytics
+  Sample images bus.jpg / zidane.jpg from Ultralytics data/images.
+
+- SCRFD-2.5G and MobileFaceNet (InsightFace buffalo_s family):
+  Model weights are for NON-COMMERCIAL RESEARCH USE ONLY.
+  https://github.com/deepinsight/insightface
+  Face sample portraits (Chandler, Joey, Monica, Phoebe, Rachel, Ross) and group photos
+  are from public SCRFD-ArcFace demo datasets (InsightFace / Radxa / Cix documentation examples).
+
+- PP-OCRv4 mobile det (PaddleOCR / RapidAI): Apache License 2.0.
+  https://github.com/PaddlePaddle/PaddleOCR
+  OCR test image ocr_11.jpg from PaddleOCR documentation images.
+
+- CLIP ViT-B/32 (OpenAI / HuggingFace Xenova export): MIT License.
+  https://github.com/openai/CLIP
+
+- bge-base-zh-v1.5 (BAAI): MIT License.
+  https://huggingface.co/BAAI/bge-base-zh-v1.5
+
+- Silero-VAD (Silero Team): MIT License.
+  https://github.com/snakers4/silero-vad

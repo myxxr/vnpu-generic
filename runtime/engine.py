@@ -180,6 +180,25 @@ def exec_cpu_op(op: str, vals: list[np.ndarray], attrs: dict):
     if op == "Sqrt": return np.sqrt(vals[0])
     if op == "Exp": return np.exp(vals[0])
     if op == "Relu": return np.maximum(vals[0], 0.0)
+    if op == "LeakyRelu": return np.where(vals[0] >= 0, vals[0], vals[0] * float(attrs.get("alpha", 0.01)))
+    if op == "Celu":
+        a = float(attrs.get("alpha", 1.0))
+        x = vals[0]
+        return np.maximum(0.0, x) + np.minimum(0.0, a * (np.exp(x / a) - 1.0))
+    if op == "HardSigmoid":
+        return np.clip(float(attrs.get("alpha", 0.2)) * vals[0] + float(attrs.get("beta", 0.5)), 0.0, 1.0)
+    if op == "BatchNormalization":
+        x, s, b, m, v = vals[:5]
+        eps = float(attrs.get("epsilon", 1e-5))
+        shp = [1, x.shape[1]] + [1] * (x.ndim - 2)
+        return (x - m.reshape(shp)) / np.sqrt(v.reshape(shp) + eps) * s.reshape(shp) + b.reshape(shp)
+    if op == "InstanceNormalization":
+        x, s, b = vals[:3]
+        eps = float(attrs.get("epsilon", 1e-5))
+        mean = np.mean(x, axis=[2, 3], keepdims=True) if x.ndim == 4 else np.mean(x, axis=-1, keepdims=True)
+        var = np.mean((x - mean) ** 2, axis=[2, 3], keepdims=True) if x.ndim == 4 else np.mean((x - mean) ** 2, axis=-1, keepdims=True)
+        shp = [1, x.shape[1]] + [1] * (x.ndim - 2)
+        return (x - mean) / np.sqrt(var + eps) * s.reshape(shp) + b.reshape(shp)
     if op == "Sigmoid": return 1.0 / (1.0 + np.exp(-vals[0]))
     if op == "Tanh": return np.tanh(vals[0])
     if op == "Identity": return vals[0]
@@ -219,7 +238,7 @@ def exec_cpu_op(op: str, vals: list[np.ndarray], attrs: dict):
         return res
     if op == "Transpose":
         perm = attrs.get("perm")
-        return np.transpose(vals[0], axes=perm) if perm is not None else np.swapaxes(vals[0], -2, -1)
+        return np.transpose(vals[0], axes=perm) if perm is not None else np.transpose(vals[0], axes=list(reversed(range(vals[0].ndim))))
     if op == "Reshape":
         shape = [int(d) for d in np.asarray(vals[1]).tolist()]
         x = vals[0]
@@ -282,11 +301,75 @@ def exec_cpu_op(op: str, vals: list[np.ndarray], attrs: dict):
             return np.mean(vals[0], axis=axes_t, keepdims=keepdims)
         return np.sum(vals[0], axis=axes_t, keepdims=keepdims)
     if op == "Flatten":
-        axis = int(attrs.get("axis", 1))
         x = vals[0]
+        axis = int(attrs.get("axis", 1)) % (x.ndim + 1) if x.ndim > 0 else 0
+        axis = min(axis, x.ndim)
         left = int(np.prod(x.shape[:axis])) if axis > 0 else 1
         right = int(np.prod(x.shape[axis:])) if axis < x.ndim else 1
         return x.reshape(left, right)
+    if op == "ArgMax":
+        axis = int(attrs.get("axis", -1))
+        keepdims = bool(attrs.get("keepdims", 1))
+        r = np.argmax(vals[0], axis=axis)
+        return (np.expand_dims(r, axis=axis) if keepdims else r).astype(np.int64)
+    if op == "ArgMin":
+        axis = int(attrs.get("axis", -1))
+        keepdims = bool(attrs.get("keepdims", 1))
+        r = np.argmin(vals[0], axis=axis)
+        return (np.expand_dims(r, axis=axis) if keepdims else r).astype(np.int64)
+    if op == "Log": return np.log(vals[0])
+    if op == "Floor": return np.floor(vals[0])
+    if op == "Ceil": return np.ceil(vals[0])
+    if op == "Size": return np.array(vals[0].size, dtype=np.int64)
+    if op == "Range":
+        s, l, d = [float(np.asarray(v).reshape(-1)[0]) for v in vals[:3]]
+        out = np.arange(s, l, d, dtype=np.float32)
+        return out.astype(np.int64) if all(v == int(v) for v in (s, l, d)) else out
+    if op == "ReduceL2":
+        axes = attrs.get("axes")
+        keepdims = bool(attrs.get("keepdims", 1))
+        if len(vals) > 1 and vals[1] is not None:
+            axes = np.asarray(vals[1]).tolist()
+        axes_t = tuple(int(a) for a in axes) if axes is not None else None
+        return np.sqrt(np.sum(vals[0] ** 2, axis=axes_t, keepdims=keepdims))
+    if op == "Resize":
+        x = vals[0]
+        sizes, scales = None, None
+        if len(vals) > 3 and vals[3] is not None and np.asarray(vals[3]).size:
+            sizes = [int(d) for d in np.asarray(vals[3]).reshape(-1).tolist()]
+        elif len(vals) > 2 and vals[2] is not None and np.asarray(vals[2]).size:
+            scales = np.asarray(vals[2], dtype=np.float64).reshape(-1).tolist()
+        mode = str(attrs.get("mode", "nearest"))
+        ct = str(attrs.get("coordinate_transformation_mode", "half_pixel"))
+        out_shape = sizes if sizes is not None else [int(round(s * sc)) for s, sc in zip(x.shape, scales)]
+        def pos_arr(o, i):
+            if ct == "align_corners":
+                p = np.linspace(0, i - 1, o) if o > 1 else np.zeros(1)
+            elif ct == "half_pixel":
+                p = np.maximum((np.arange(o) + 0.5) * (i / float(o)) - 0.5, 0.0)
+            else:
+                p = np.arange(o) * (i / float(o))
+            return np.clip(p, 0.0, float(i - 1))
+        if mode == "nearest":
+            out = x
+            for d in range(x.ndim):
+                if x.shape[d] != out_shape[d]:
+                    ix = np.floor(pos_arr(out_shape[d], x.shape[d])).astype(int)
+                    out = np.take(out, ix, axis=d)
+            return out
+        h0, w0, oh, ow = x.shape[-2], x.shape[-1], out_shape[-2], out_shape[-1]
+        py, px = pos_arr(oh, h0), pos_arr(ow, w0)
+        y0, y1 = np.floor(py).astype(int), np.minimum(np.floor(py).astype(int) + 1, h0 - 1)
+        x0, x1 = np.floor(px).astype(int), np.minimum(np.floor(px).astype(int) + 1, w0 - 1)
+        wy = (py - y0)[:, None]
+        wx = (px - x0)[None, :]
+        xf = x.reshape((-1, h0, w0))
+        Ia = xf[:, y0[:, None], x0[None, :]]
+        Ib = xf[:, y0[:, None], x1[None, :]]
+        Ic = xf[:, y1[:, None], x0[None, :]]
+        Id = xf[:, y1[:, None], x1[None, :]]
+        out = Ia * (1 - wy) * (1 - wx) + Ib * (1 - wy) * wx + Ic * wy * (1 - wx) + Id * wy * wx
+        return out.reshape(tuple(out_shape)).astype(x.dtype)
     if op == "Where":
         return np.where(vals[0], vals[1], vals[2])
     if op == "Equal":

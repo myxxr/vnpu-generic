@@ -30,7 +30,9 @@ NPU_OPS = {
     "Conv", "MatMul", "Gemm", "Add", "Mul", "Sub", "Div", "Relu", "Sigmoid", "Tanh",
     "Softmax", "ReduceMean", "Sqrt", "Transpose", "Reshape", "Concat", "Slice",
     "Squeeze", "Unsqueeze", "AveragePool", "GlobalAveragePool", "MaxPool", "Clip",
-    "Neg", "Abs", "Exp", "Erf", "Identity",
+    "Neg", "Abs", "Exp", "Erf", "Identity", "LayerNormalization", "Gelu",
+    "LeakyRelu", "BatchNormalization", "PRelu", "ConvTranspose", "HardSigmoid", "Resize",
+    "Split", "Flatten",
 }
 
 
@@ -99,6 +101,8 @@ def infer_shapes_slim(model_proto):
     """Run ONNX shape inference on a slim copy without large raw weight bytes (avoids protobuf 2GB limit)."""
     import copy as _c
     m2 = _c.deepcopy(model_proto)
+    # Clear stale value_info so shape inference never conflicts with pre-fold elem_type declarations
+    m2.graph.ClearField("value_info")
     for t in m2.graph.initializer:
         if t.ByteSize() > 65536:
             for fld in ("raw_data", "float_data", "int32_data", "int64_data", "double_data", "uint64_data"):
@@ -163,8 +167,8 @@ def simplify_onnx(model, sample_feeds=None):
     for k in list(init_map.keys()):
         arr = init_map[k]
         if isinstance(arr, np.ndarray) and arr.dtype.kind == "f" and arr.size and float(arr.min()) < -1e5:
-            arr2 = np.where(arr < -1e4, -10000.0, arr).astype(arr.dtype)
-            init_map[k] = arr2
+            init_map[k] = np.where(arr < -1e4, -10000.0, arr).astype(arr.dtype)
+
 
     # Collect known static tensor shapes before folding (Shape(x) is constant for static shapes)
     pre_shapes = {}
@@ -245,6 +249,92 @@ def simplify_onnx(model, sample_feeds=None):
         nodes = new_nodes
         if not changed:
             break
+
+    # Normalize integer shape/axes/range input slots to int64 for strict ORT validation
+    prod_tmp = {o: n for n in nodes for o in n.output}
+    extra_casts = []
+    def norm_i64(tname):
+        if not tname:
+            return tname
+        if tname in init_map:
+            arr = init_map[tname]
+            if arr.dtype != np.int64:
+                init_map[tname] = arr.astype(np.int64)
+            return tname
+        p = prod_tmp.get(tname)
+        if p is not None and p.op_type == "Shape":
+            return tname
+        nt = tname + f"_vn_i64_{len(extra_casts)}"
+        cn = helper.make_node("Cast", [tname], [nt], name=f"vn_cast_i64_{len(extra_casts)}", to=TensorProto.INT64)
+        extra_casts.append(cn)
+        return nt
+    for n in nodes:
+        if n.op_type == "Reshape" and len(n.input) >= 2:
+            n.input[1] = norm_i64(n.input[1])
+        elif n.op_type in ("Unsqueeze", "Squeeze") and len(n.input) >= 2:
+            n.input[1] = norm_i64(n.input[1])
+        elif n.op_type == "Range" and len(n.input) == 3:
+            for k in range(3):
+                n.input[k] = norm_i64(n.input[k])
+    nodes.extend(extra_casts)
+    graph.ClearField("value_info")
+
+    # Exact ORT-based constant folding for pure-constant subgraphs (Where/Equal/Range/Concat/Shape/Slice/etc.)
+    # Eliminates hand-written shape-expression emulation discrepancies.
+    FOLD2_OPS = {"Where", "Equal", "ConstantOfShape", "Range", "Less", "LessOrEqual", "Greater", "GreaterOrEqual",
+                 "And", "Or", "Not", "Cast", "Concat", "Unsqueeze", "Squeeze", "Slice", "Gather", "Reshape",
+                 "Add", "Sub", "Mul", "Div", "Pow", "Neg", "Shape", "Identity", "Expand", "Tile", "ReduceMean"}
+    for _pass in range(8):
+        cand = []
+        known = set(init_map.keys())
+        for n in nodes:
+            if n.op_type in FOLD2_OPS and all((not t) or (t in known) for t in n.input):
+                cand.append(n)
+                for o in n.output:
+                    if o:
+                        known.add(o)
+        if not cand:
+            break
+        try:
+            import onnxruntime as _ort
+            import tempfile as _tmp, shutil as _sh, os as _os
+            cset = set(id(n) for n in cand)
+            cand_outs_all = {o for n in cand for o in n.output if o}
+            init_names = sorted({t for n in cand for t in n.input if t and t in init_map and t not in cand_outs_all})
+            init_list = [numpy_helper.from_array(np.asarray(init_map[t]), name=t) for t in init_names]
+            out_names_cand = list(dict.fromkeys(o for n in cand for o in n.output if o))
+            probe_g = helper.make_graph(list(cand), "probe", [], [], initializer=init_list)
+            pm_sh = helper.make_model(probe_g, opset_imports=list(model.opset_import))
+            pm_sh.ir_version = model.ir_version
+            m_inf_tmp = onnx.shape_inference.infer_shapes(pm_sh, strict_mode=False)
+            vimap = {vi.name: vi.type.tensor_type.elem_type for vi in m_inf_tmp.graph.value_info if vi.type.HasField("tensor_type")}
+            pm_sh.graph.ClearField("value_info")
+            for o in out_names_cand:
+                et = vimap.get(o) or TensorProto.INT64
+                pm_sh.graph.output.append(helper.make_tensor_value_info(o, et, None))
+            sm = pm_sh
+            tdir = _tmp.mkdtemp(prefix="vnpu_fold_")
+            try:
+                tp = _os.path.join(tdir, "fold.onnx")
+                onnx.save_model(sm, tp, save_as_external_data=False)
+                sess_f = _ort.InferenceSession(tp, providers=["CPUExecutionProvider"])
+                outs_f = sess_f.run(out_names_cand, {})
+                del sess_f
+            finally:
+                _sh.rmtree(tdir, ignore_errors=True)
+            for o, arr in zip(out_names_cand, outs_f):
+                init_map[o] = np.asarray(arr)
+                pre_shapes[o] = list(np.asarray(arr).shape)
+            nodes = [n for n in nodes if id(n) not in cset]
+        except Exception as e:
+            print(f"ORT exact const-fold pass warning: {type(e).__name__}: {str(e)[:200]}", flush=True)
+            break
+
+    # Post-fold sanitize: ORT exact folding may have produced fresh -inf / -3.4e38 mask constants
+    for k in list(init_map.keys()):
+        arr = init_map[k]
+        if isinstance(arr, np.ndarray) and arr.dtype.kind == "f" and arr.size and float(arr.min()) < -1e5:
+            init_map[k] = np.where(arr < -1e4, -10000.0, arr).astype(arr.dtype)
 
     # DCE starting from graph outputs
     prod = {}
