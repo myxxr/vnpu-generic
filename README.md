@@ -14,6 +14,31 @@
    - 通用 C 运行库 `libvnpu.so`（基于 VIPLite）：加载任意 `.nb`（支持 **1～16 个输入、1～16 个输出**），自动查询 `FP32 / FP16 / INT16 / INT8 / UINT8` 格式、定点位置 `fl`、仿射 `scale / zero_point`，在 C 层完成 buffer 分配、prepare 与执行；
    - Python 图执行器 `GraphEngine`（仅需 `numpy` + 标准库 `ctypes`，板端无需 PyTorch / onnxruntime）：按 manifest 拓扑计划执行子图，自动在 NPU 边界做输入量化与输出反量化；CPU 节点由内置 numpy 算子解释器执行（支持 `RMSNorm`、`LayerNormalization`、`Add/Sub/Mul/Div`、`MatMul/Gemm`、`Softmax`、`Slice/Concat/Reshape/Gather/Transpose`、`Cast/Shape` 等常用编码器算子）。
 
+## 预编译成品下载（免 ACUITY、免 x86 编译）
+
+已经帮你把 ARM64 引擎和 3 个常用模型编译打包好放在 **[GitHub Releases](https://github.com/myxxr/vnpu-generic/releases/tag/v1.0.0-prebuilt)**：
+
+1. **[vnpu-engine-arm64-prebuilt.tar.gz](https://github.com/myxxr/vnpu-generic/releases/download/v1.0.0-prebuilt/vnpu-engine-arm64-prebuilt.tar.gz)**：预编译板端运行库 `libvnpu.so` + `engine.py` + `benchmark.py`。
+2. **[minilm-l12-int16-prebuilt.tar.gz](https://github.com/myxxr/vnpu-generic/releases/download/v1.0.0-prebuilt/minilm-l12-int16-prebuilt.tar.gz)**：MiniLM-L12 int16 成品包（自带精度自检基准，约 37MB）。
+3. **[resnet18-uint8-prebuilt.tar.gz](https://github.com/myxxr/vnpu-generic/releases/download/v1.0.0-prebuilt/resnet18-uint8-prebuilt.tar.gz)**：ResNet-18 uint8 成品包（约 8MB，自带 Top-1 对比）。
+4. **[bge-m3-int16-prebuilt.tar.gz](https://github.com/myxxr/vnpu-generic/releases/download/v1.0.0-prebuilt/bge-m3-int16-prebuilt.tar.gz)**：BGE-M3 int16 成品包（约 1.3GB，已含嵌入常量表，无需另下 2.2GB 权重）。
+
+在香橙派 4 Pro 上解压后**直接一键自检精度与速度**（以 MiniLM 为例，其他换包名即可）：
+
+```bash
+sudo apt-get install -y python3-numpy
+tar -xzf vnpu-engine-arm64-prebuilt.tar.gz
+tar -xzf minilm-l12-int16-prebuilt.tar.gz
+python3 runtime/benchmark.py ./minilm --lib runtime/libvnpu.so --loops 20
+
+# ResNet-18 加 --classify 查看 Top-1 分类一致率：
+python3 runtime/benchmark.py ./resnet18 --lib runtime/libvnpu.so --classify --loops 50
+# BGE-M3：
+python3 runtime/benchmark.py ./bge_m3 --lib runtime/libvnpu.so --loops 10
+```
+
+若跨系统版本导致预编译 `.so` 不能加载，运行 `runtime/build.sh` 可在 1 秒内用本机 gcc 重新编译。在自己的 Python 代码中调用：`from engine import GraphEngine`（把 `runtime/` 加入 `PYTHONPATH`）。
+
 ## 实测效果（同一套板端引擎二进制与 Python 代码，零模型专属修改）
 
 | 模型 | 自动策略 | NPU 子图数 | 与 FP32 余弦相似度 | 延迟 |
