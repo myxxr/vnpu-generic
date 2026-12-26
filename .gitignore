@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.so
+*.nb
+*.onnx
+*.data
+*.npz
+*.npy
+work/
+jobs/
+bundle*/
